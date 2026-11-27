@@ -239,6 +239,67 @@
     return list;
   }
 
+  /**
+   * Build compliance units from a detail table that already states, per account
+   * and product, whether the product was required (Target) and purchased (Actual).
+   *
+   * A product counts as purchased only when it was also required — a row with
+   * Target 0 and Actual 1 is an account buying something outside its list, which
+   * must not inflate compliance.
+   *
+   * Returns the same unit shape as complianceUnits(), so every rollup, chart,
+   * drill-down and export downstream is unchanged.
+   */
+  function complianceUnitsFromDetail(rows, keys) {
+    if (!rows || !rows.length) return [];
+    var units = Object.create(null), order = [], i, r, key, u;
+
+    for (i = 0; i < rows.length; i++) {
+      r = rows[i];
+      var cust = r[keys.customercode];
+      if (D.isBlank(cust)) continue;
+      var pc = String(r[keys.productclass] || '').trim();
+      key = cust + '\u0001' + pc;
+      u = units[key];
+      if (!u) {
+        u = units[key] = {
+          customer: cust,
+          customerName: r[keys.customer] || cust,
+          productClass: pc,
+          channelTally: Object.create(null),
+          salesmanTally: Object.create(null),
+          required: 0, purchased: 0
+        };
+        order.push(key);
+      }
+      var ch = String(r[keys.channel] || '').trim();
+      if (ch) u.channelTally[ch] = (u.channelTally[ch] || 0) + 1;
+      var sm = String(r[keys.salesman] || '').trim();
+      if (sm) u.salesmanTally[sm] = (u.salesmanTally[sm] || 0) + 1;
+      if (r.__t > 0) { u.required++; if (r.__a > 0) u.purchased++; }
+    }
+
+    function dominant(tally) {
+      var best = '', n = -1;
+      for (var k in tally) if (tally[k] > n) { n = tally[k]; best = k; }
+      return best;
+    }
+
+    return order.map(function (k) {
+      var x = units[k];
+      x.channel = dominant(x.channelTally);
+      x.salesman = dominant(x.salesmanTally);
+      if (x.required > 0) {
+        x.pct = (x.purchased / x.required) * 100;
+        x.compliant = x.pct >= D.CONFIG.complianceThreshold;
+        x.evaluated = true;
+      } else {
+        x.pct = null; x.compliant = false; x.evaluated = false;
+      }
+      return x;
+    });
+  }
+
   function complianceRollup(units, groupBy) {
     // groupBy: 'salesman' | 'channel' | 'productClass'
     var g = Object.create(null);
@@ -410,7 +471,8 @@
     nf: nf, peso: peso, pesoShort: pesoShort, pct: pct, esc: esc, tone: tone,
     sellout: sellout, selloutTotals: selloutTotals,
     ubaTotal: ubaTotal, ubaBy: ubaBy, ubaMatrix: ubaMatrix,
-    complianceUnits: complianceUnits, complianceRollup: complianceRollup, complianceOverall: complianceOverall,
+    complianceUnits: complianceUnits, complianceUnitsFromDetail: complianceUnitsFromDetail,
+    complianceRollup: complianceRollup, complianceOverall: complianceOverall,
     summarySellout: summarySellout, summaryUBA: summaryUBA, summaryCompliance: summaryCompliance
   };
 })(window);

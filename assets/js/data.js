@@ -50,6 +50,8 @@
 
   function isBlank(v) { var s = String(v == null ? '' : v).trim(); return s === '' || s === '-' || s === '—'; }
 
+  function nfmt(n) { return Number(n || 0).toLocaleString('en-PH'); }
+
   function hash(str) {                              // cheap change-detection digest
     var h = 5381, i = str.length;
     while (i) { h = (h * 33) ^ str.charCodeAt(--i); }
@@ -175,6 +177,20 @@
     var r = detectRoles(table.normHeaders), n = table.normHeaders;
     var has = function (k) { return !!r[k]; };
     var hasCustomer = has('customer') || has('customercode');
+    var hasProduct = has('productcode') || has('product');
+
+    /* Compliance detail table — one row per account per required product, with
+       its own Target (required) and Actual (purchased) flags. These LOOK like
+       sellout fact tables, so this test must come first: otherwise their rows
+       are appended to the sellout data and corrupt the sellout totals. */
+    var hasKpiColumn = n.indexOf('kpi') >= 0;
+    var nameIsCompliance = /mcl|must.?carry|promo/i.test(tab.name);
+    if ((hasKpiColumn || nameIsCompliance) && has('target') && has('actual') && hasCustomer && hasProduct) {
+      var kind = /mcl|must.?carry/i.test(tab.name) ? 'mcl'
+               : /promo/i.test(tab.name) ? 'promo'
+               : null;                                  // resolved from the KPI column at build time
+      return { kind: 'compliance', which: kind, kpiCol: hasKpiColumn ? 'kpi' : null, roles: r };
+    }
 
     // Fact table: target + actual at transaction/account grain.
     if (has('target') && has('actual') && hasCustomer) return { kind: 'fact', roles: r };
@@ -233,6 +249,7 @@
   var model = {
     loaded: false, rows: [], roles: {}, dims: [], headerLabels: {},
     requirements: { mcl: null, promo: null },
+    compliance: { mcl: null, promo: null },
     tabs: [], notices: [], lastRefresh: null, digest: ''
   };
 
@@ -250,7 +267,7 @@
   }
 
   function build(loaded) {
-    var facts = [], reqs = [], lookups = [], digestParts = [];
+    var facts = [], reqs = [], lookups = [], comps = [], digestParts = [];
 
     loaded.forEach(function (L) {
       if (L.error) { model.notices.push({ level: 'warn', text: 'Could not read tab “' + L.tab.name + '”: ' + L.error }); return; }
@@ -259,6 +276,7 @@
       var c = classify(L.tab, L.table);
       L.cls = c;
       if (c.kind === 'fact') facts.push(L);
+      else if (c.kind === 'compliance') comps.push(L);
       else if (c.kind === 'requirement') reqs.push(L);
       else lookups.push(L);
     });
@@ -315,6 +333,8 @@
         var src = map[r[key]];
         newCols.forEach(function (c) { r[c] = src ? src[c] : ''; });
       });
+      // remembered so the same enrichment can be applied to compliance rows
+      L.__joinKey = key; L.__joinCols = newCols; L.__joinMap = map;
       L.table.normHeaders.forEach(function (k, i) { if (!labels[k]) labels[k] = L.table.headers[i]; });
       factKeys = factKeys.concat(newCols);
 
@@ -351,6 +371,100 @@
                 'Populate the “MCL Target” tab with the real must-carry list to separate them.'
         });
       }
+    }
+
+    /* ---- Compliance detail tables (MCL / Promo at account × product grain)
+       Each row carries its own Target (required) and Actual (purchased) flag,
+       so compliance is read straight from the sheet instead of being inferred
+       from a product list plus the sellout data. */
+    model.compliance = { mcl: null, promo: null };
+    if (comps.length) {
+      // Product attributes from the sellout table, so Category / Brand / Variant
+      // filters narrow the compliance charts too.
+      var prodAttr = Object.create(null), attrKeys = [];
+      ['category', 'brand', 'variant'].forEach(function (rk) { if (roles[rk]) attrKeys.push(roles[rk]); });
+      var fPcK = roles.productcode;
+      if (fPcK && attrKeys.length) {
+        for (var pi = 0; pi < rows.length; pi++) {
+          var pcode = rows[pi][fPcK];
+          if (isBlank(pcode) || prodAttr[pcode]) continue;
+          var bag = {};
+          for (var ai = 0; ai < attrKeys.length; ai++) bag[attrKeys[ai]] = rows[pi][attrKeys[ai]];
+          prodAttr[pcode] = bag;
+        }
+      }
+
+      comps.forEach(function (L) {
+        var cr = L.cls.roles, detail = L.table.rows;
+        var which = L.cls.which;
+        if (!which && L.cls.kpiCol) {
+          var kv = String((detail[0] || {})[L.cls.kpiCol] || '').toLowerCase();
+          which = kv.indexOf('promo') >= 0 ? 'promo' : (kv.indexOf('mcl') >= 0 ? 'mcl' : null);
+        }
+        if (!which) which = model.compliance.mcl ? 'promo' : 'mcl';
+
+        var tk = cr.target, ak = cr.actual;
+        detail.forEach(function (r) { r.__t = toNumber(r[tk]); r.__a = toNumber(r[ak]); });
+
+        // Alias this tab's columns onto the SELLOUT role keys, so the global
+        // filters (keyed to the sellout schema) narrow these rows as well.
+        var alias = [];
+        ['channel', 'salesman', 'salesmancode', 'productclass', 'customer', 'customercode', 'product', 'productcode']
+          .forEach(function (rk) {
+            if (roles[rk] && cr[rk] && roles[rk] !== cr[rk]) alias.push([roles[rk], cr[rk]]);
+          });
+        if (alias.length) {
+          detail.forEach(function (r) {
+            for (var i = 0; i < alias.length; i++) {
+              // fill only — never clobber a column this tab already carries
+              if (r[alias[i][0]] === undefined) r[alias[i][0]] = r[alias[i][1]];
+            }
+          });
+        }
+
+        // Apply the same lookup joins the fact table got (e.g. Salesman Position).
+        lookups.forEach(function (LK) {
+          if (!LK.__joinKey) return;
+          var jk = LK.__joinKey, jc = LK.__joinCols, jm = LK.__joinMap;
+          detail.forEach(function (r) {
+            var src = jm[r[jk]];
+            for (var i = 0; i < jc.length; i++) r[jc[i]] = src ? src[jc[i]] : '';
+          });
+        });
+
+        // Join product attributes by product code.
+        var cPcK = cr.productcode || cr.product;
+        if (cPcK && attrKeys.length) {
+          detail.forEach(function (r) {
+            var bag2 = prodAttr[r[cPcK]];
+            for (var i = 0; i < attrKeys.length; i++) {
+              if (r[attrKeys[i]] === undefined) r[attrKeys[i]] = bag2 ? bag2[attrKeys[i]] : '';
+            }
+          });
+        }
+
+        model.compliance[which] = {
+          name: L.tab.name,
+          rows: detail,
+          schema: Object.keys(detail[0] || {}),
+          keys: {
+            customercode: cr.customercode || cr.customer,
+            customer: cr.customer || cr.customercode,
+            productclass: cr.productclass,
+            channel: roles.channel || cr.channel,
+            salesman: roles.salesman || cr.salesman || cr.salesmancode,
+            productcode: cPcK
+          }
+        };
+
+        var req = 0, got = 0;
+        detail.forEach(function (r) { if (r.__t > 0) { req++; if (r.__a > 0) got++; } });
+        model.notices.push({
+          level: 'info',
+          text: 'Read <strong>' + which.toUpperCase() + '</strong> compliance from tab “' + L.tab.name + '” — ' +
+                nfmt(detail.length) + ' account/product rows, ' + nfmt(req) + ' required, ' + nfmt(got) + ' purchased.'
+        });
+      });
     }
 
     // ---- Numeric pre-parse + derived period fields
@@ -491,6 +605,24 @@
   }
 
   /**
+   * Filter an auxiliary row set (a compliance detail table) by the dashboard
+   * selections. Dimensions that set does not carry are ignored rather than
+   * matching nothing — otherwise one unrelated filter would blank the chart.
+   */
+  function applyFiltersToRows(rows, selections, schema) {
+    if (!rows || !rows.length) return [];
+    var known = Object.create(null), active = Object.create(null), i, k;
+    (schema || Object.keys(rows[0])).forEach(function (key) { known[key] = 1; });
+    for (k in selections) {
+      if (!known[k]) continue;
+      if (selections[k] && selections[k].length) active[k] = selections[k];
+    }
+    var out = [];
+    for (i = 0; i < rows.length; i++) if (matches(rows[i], active, null)) out.push(rows[i]);
+    return out;
+  }
+
+  /**
    * Cascade: the options a dimension should offer are the values still
    * reachable given every OTHER dimension's selection. Counts come from the
    * fully-filtered set so the numbers next to each option are meaningful.
@@ -524,6 +656,7 @@
     model: model,
     load: load,
     applyFilters: applyFilters,
+    applyFiltersToRows: applyFiltersToRows,
     optionsFor: optionsFor,
     checkForChanges: checkForChanges,
     toNumber: toNumber,

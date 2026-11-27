@@ -638,7 +638,8 @@
   function buildComplianceBlocks(host, units, overall, kpiName, prefix) {
     if (!units) {
       host.appendChild(block({ id: prefix + 'na', title: kpiName + ' Compliance',
-        empty: 'No ' + kpiName + ' product list found in the workbook.' }));
+        empty: 'No ' + kpiName + ' data found in the workbook. Add a tab named “' + kpiName +
+               '” with one row per account and product, carrying Target (required) and Actual (purchased).' }));
       return;
     }
 
@@ -884,10 +885,23 @@
   function compute() {
     var rows = D.applyFilters(state.selections);
     var custKey = M.roles.customercode || M.roles.customer;
-    var mclUnits = K.complianceUnits(rows, M.roles, M.requirements.mcl);
-    var promoUnits = M.requirements.promo === M.requirements.mcl
-      ? mclUnits
-      : K.complianceUnits(rows, M.roles, M.requirements.promo);
+
+    /* Compliance comes from a per-account detail tab when the workbook has one
+       (the current MCL / PROMO tabs), and falls back to the older
+       product-reference-list method otherwise. Either way the detail rows are
+       narrowed by the same global filters as every other chart. */
+    function unitsFor(which) {
+      var src = M.compliance && M.compliance[which];
+      if (src && src.rows && src.rows.length) {
+        return K.complianceUnitsFromDetail(
+          D.applyFiltersToRows(src.rows, state.selections, src.schema), src.keys);
+      }
+      var req = M.requirements && M.requirements[which];
+      return req ? K.complianceUnits(rows, M.roles, req) : null;
+    }
+
+    var mclUnits = unitsFor('mcl');
+    var promoUnits = unitsFor('promo');
 
     var denom = 0;
     if (custKey) {
