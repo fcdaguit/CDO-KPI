@@ -719,11 +719,19 @@
         data: {
           labels: shown.map(function (s) { return s.label; }),
           datasets: [{
-            label: 'Compliance %',
+            label: 'Accounts compliant %',
             data: shown.map(function (s) { return Number(s.pct.toFixed(2)); }),
             backgroundColor: shown.map(function (s) {
               return s.pct >= 100 ? cssVar('--c-good') : (s.pct >= D.CONFIG.complianceThreshold ? cssVar('--fast-primary') : (s.pct >= 50 ? cssVar('--c-warn') : cssVar('--c-bad')));
             }),
+            borderRadius: 4, maxBarThickness: 50
+          }, {
+            /* Early in a period almost no account has reached the 85% bar, so the
+               compliance series is a row of zeros. Slot fill shows the progress
+               underneath it — how much of the required list has been bought. */
+            label: 'Product slots filled %',
+            data: shown.map(function (s) { return Number(s.avgProductPct.toFixed(2)); }),
+            backgroundColor: cssVar('--fast-accent'),
             borderRadius: 4, maxBarThickness: 50
           }]
         },
@@ -733,11 +741,10 @@
             y: Object.assign(baseOptions(function (v2) { return v2 + '%'; }).scales.y, { max: 100, title: { display: true, text: '% of accounts compliant', color: tickColor(), font: { family: 'Poppins', size: 11.5 } } })
           },
           plugins: Object.assign(baseOptions().plugins, {
-            legend: { display: false },
             cdoTopLabels: { labels: shown.map(function (s) { return K.pct(s.pct, s.pct >= 10 ? 0 : 1); }) },
             tooltip: Object.assign(baseOptions().plugins.tooltip, {
               callbacks: {
-                label: function (c) { return K.pct(c.parsed.y) + ' compliant'; },
+                label: function (c) { return c.dataset.label.replace(' %', '') + ': ' + K.pct(c.parsed.y); },
                 afterBody: function (items) {
                   var s = shown[items[0].dataIndex];
                   return [K.nf(s.compliant) + ' of ' + K.nf(s.total) + ' accounts ≥ ' + D.CONFIG.complianceThreshold + '%',
